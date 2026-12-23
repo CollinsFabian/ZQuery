@@ -19,7 +19,9 @@ class MysqliConnection implements ConnectionInterface
     public function prepare(string $sql): StatementInterface
     {
         $stmt = $this->mysqli->prepare($sql);
-        if (!$stmt) throw new QueryException($sql, [], $this->mysqli->error);
+        if (!$stmt) {
+            throw new QueryException($sql, [], $this->mysqli->error, $this->mysqli->sqlstate, $this->mysqli->errno);
+        }
 
         return new MysqliStatement($stmt);
     }
@@ -34,7 +36,7 @@ class MysqliConnection implements ConnectionInterface
         } catch (QueryException $e) {
             throw $e;
         } catch (\Throwable $e) {
-            throw new QueryException($sql, $params, $e->getMessage());
+            throw QueryException::fromThrowable($sql, $params, $e);
         }
     }
 

@@ -28,19 +28,20 @@ class MysqlGrammar extends AbstractGrammar
 
     public function compileUpdate(QueryBuilder $builder): array
     {
-        $this->requireWhere($builder, 'UPDATE');
+        $this->requireSafeWrite($builder, 'UPDATE');
+        [$set, $values] = $this->compileSet($builder);
 
         $sql = 'UPDATE ' . $this->escapeIdentifier($builder->getTable())
-            . ' SET ' . $this->compileSet($builder)
+            . ' SET ' . $set
             . ' WHERE ' . $builder->getWhere()->toSql($this)
             . $this->orderAndLimit($builder);
 
-        return ['sql' => $sql, 'params' => array_merge(array_values($builder->getUpdateData()), $builder->getBindings())];
+        return ['sql' => $sql, 'params' => array_merge($values, $builder->getBindings())];
     }
 
     public function compileDelete(QueryBuilder $builder): array
     {
-        $this->requireWhere($builder, 'DELETE');
+        $this->requireSafeWrite($builder, 'DELETE');
 
         $sql = 'DELETE FROM ' . $this->escapeIdentifier($builder->getTable())
             . ' WHERE ' . $builder->getWhere()->toSql($this)

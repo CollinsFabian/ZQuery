@@ -28,6 +28,21 @@ final class WhereClause
         return $this;
     }
 
+    /**
+     * Compare a column with SQL used as written, e.g. a compiled subquery.
+     */
+    public function addExpression(string $column, string $operator, string $sql, string $boolean = self::AND): self
+    {
+        $this->conditions[] = [
+            'type' => 'expression',
+            'boolean' => $boolean,
+            'column' => $column,
+            'operator' => Operator::normalize($operator),
+            'sql' => $sql,
+        ];
+        return $this;
+    }
+
     public function addRaw(string $sql, string $boolean = self::AND): self
     {
         $this->conditions[] = ['type' => 'raw', 'boolean' => $boolean, 'sql' => $sql];
@@ -47,6 +62,7 @@ final class WhereClause
         foreach ($this->conditions as $i => $condition) {
             $piece = match ($condition['type']) {
                 'raw' => $condition['sql'],
+                'expression' => sprintf('%s %s %s', $grammar->escapeIdentifier($condition['column']), $condition['operator'], $condition['sql']),
                 'group' => '(' . $condition['group']->toSql($grammar) . ')',
                 default => sprintf('%s %s ?', $grammar->escapeIdentifier($condition['column']), $condition['operator']),
             };

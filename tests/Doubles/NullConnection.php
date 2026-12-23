@@ -18,6 +18,9 @@ final class NullConnection implements ConnectionInterface
     /** @var string|int Value returned by lastInsertId(). */
     public string|int $lastId = 0;
 
+    /** Thrown by every rollBack() call while set. */
+    public ?\Throwable $rollBackError = null;
+
     public function prepare(string $sql): StatementInterface
     {
         return new NullStatement();
@@ -43,6 +46,10 @@ final class NullConnection implements ConnectionInterface
     public function rollBack(): void
     {
         $this->transactionCalls[] = 'rollback';
+
+        if ($this->rollBackError !== null) {
+            throw $this->rollBackError;
+        }
     }
 
     public function lastInsertId(): string|int

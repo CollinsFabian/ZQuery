@@ -112,7 +112,8 @@ class ZQuery
     }
 
     /**
-     * Roll back the transaction, or back to the innermost savepoint.
+     * Roll back the transaction, or back to the innermost savepoint. The level counts as
+     * closed even when the driver throws, so a lost connection cannot leave the nesting stuck.
      *
      * @throws \LogicException When no transaction is open.
      */
@@ -120,20 +121,21 @@ class ZQuery
     {
         $depth = $this->openTransactionDepth('roll back');
 
+        $this->transactionDepth = $depth;
+
         if ($depth === 0) {
             $this->connection->rollBack();
         } else {
             $this->connection->execute("ROLLBACK TO SAVEPOINT zq_sp_{$depth}");
         }
-
-        $this->transactionDepth = $depth;
     }
 
     /**
      * Run $callback inside a transaction and return its result. The callback receives this
      * instance and is never rebound, so `$this` inside it stays whatever it was where you wrote it.
      * It commits when the callback returns and rolls back, then rethrows, when it throws.
-     * Nested calls use savepoints.
+     * Nested calls use savepoints. If the rollback fails too, the original exception is still the
+     * one thrown.
      *
      * @param callable(self): mixed $callback
      * @throws \LogicException When the callback leaves its transaction unbalanced.
@@ -156,7 +158,11 @@ class ZQuery
         } catch (\Throwable $e) {
             // Also unwinds any transaction the callback opened and did not close
             while ($this->transactionDepth >= $level) {
-                $this->rollBack();
+                try {
+                    $this->rollBack();
+                } catch (\Throwable) {
+                    // $e is the cause; a failed rollback (lost connection, implicit commit) must not hide it
+                }
             }
 
             throw $e;

@@ -46,13 +46,52 @@ abstract class AbstractGrammar implements GrammarInterface
         }
 
         $columns = array_map([$this, 'escapeIdentifier'], $builder->getInsertColumns());
-        $placeholders = '(' . implode(', ', array_fill(0, count($columns), '?')) . ')';
+
+        $tuples = [];
+        $params = [];
+        foreach ($rows as $row) {
+            $tuples[] = '(' . implode(', ', array_map(
+                function (mixed $value) use (&$params): string {
+                    return $this->valueSql($value, $params);
+                },
+                $row
+            )) . ')';
+        }
 
         $sql = 'INSERT INTO ' . $this->escapeIdentifier($builder->getTable())
             . ' (' . implode(', ', $columns) . ') VALUES '
-            . implode(', ', array_fill(0, count($rows), $placeholders));
+            . implode(', ', $tuples);
 
-        return ['sql' => $sql, 'params' => array_merge(...$rows)];
+        return ['sql' => $sql, 'params' => $params];
+    }
+
+    /**
+     * SQL for one written value: a RawExpression as written, anything else bound onto $params.
+     */
+    private function valueSql(mixed $value, array &$params): string
+    {
+        if ($value instanceof RawExpression) {
+            return $value->get();
+        }
+
+        $params[] = $value;
+        return '?';
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     * @return array{0: string[], 1: array} `col = ?` or `col = <raw SQL>` pieces and their bound params.
+     */
+    private function assignments(array $data): array
+    {
+        $parts = [];
+        $params = [];
+
+        foreach ($data as $column => $value) {
+            $parts[] = $this->escapeIdentifier((string) $column) . ' = ' . $this->valueSql($value, $params);
+        }
+
+        return [$parts, $params];
     }
 
     /**
@@ -67,24 +106,15 @@ abstract class AbstractGrammar implements GrammarInterface
         }
 
         $parts = [];
-        $params = [];
 
         foreach ($upsert['copy'] as $column) {
             $escaped = $this->escapeIdentifier($column);
             $parts[] = "{$escaped} = " . $copyExpression($escaped);
         }
 
-        foreach ($upsert['set'] as $column => $value) {
-            $escaped = $this->escapeIdentifier((string) $column);
-            if ($value instanceof RawExpression) {
-                $parts[] = "{$escaped} = " . $value->get();
-            } else {
-                $parts[] = "{$escaped} = ?";
-                $params[] = $value;
-            }
-        }
+        [$set, $params] = $this->assignments($upsert['set']);
 
-        return [$parts, $params];
+        return [[...$parts, ...$set], $params];
     }
 
     public function escapeIdentifier(string $identifier): string
@@ -119,29 +149,43 @@ abstract class AbstractGrammar implements GrammarInterface
     }
 
     /**
+     * Refuse an UPDATE/DELETE that could touch more rows than the builder describes.
+     *
+     * @throws \LogicException When the builder has clauses the statement cannot express.
      * @throws \RuntimeException When the builder has no WHERE clause.
      */
-    protected function requireWhere(QueryBuilder $builder, string $verb): void
+    protected function requireSafeWrite(QueryBuilder $builder, string $verb): void
     {
+        $unsupported = array_keys(array_filter([
+            'join()' => $builder->getJoins() !== [],
+            'groupBy()' => $builder->hasGroupBy(),
+            'having()' => $builder->hasHaving(),
+        ]));
+
+        if ($unsupported !== []) {
+            throw new \LogicException(
+                "{$verb} does not support " . implode(', ', $unsupported) . '. Filter with whereIn() or whereExists() and a subquery.'
+            );
+        }
+
         if (!$builder->hasWhere()) {
             throw new \RuntimeException("Unsafe {$verb} without WHERE clause.");
         }
     }
 
     /**
-     * @return string `col = ?, col2 = ?` for the builder's update data.
+     * @return array{0: string, 1: array} The SET list for the builder's update data, and its bound params.
      * @throws \RuntimeException When there is nothing to update.
      */
-    protected function compileSet(QueryBuilder $builder): string
+    protected function compileSet(QueryBuilder $builder): array
     {
         $data = $builder->getUpdateData();
         if ($data === []) {
             throw new \RuntimeException('UPDATE requires at least one column.');
         }
 
-        return implode(', ', array_map(
-            fn(string $column): string => $this->escapeIdentifier($column) . ' = ?',
-            array_keys($data)
-        ));
+        [$parts, $params] = $this->assignments($data);
+
+        return [implode(', ', $parts), $params];
     }
 }

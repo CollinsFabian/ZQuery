@@ -15,6 +15,7 @@ declare(strict_types=1);
  *    and the database itself is never dropped.
  *
  * Skips (exit 0) when the PHP extensions are missing or the server cannot be reached.
+ * Set ZQUERY_TEST_REQUIRED=1 (as CI does) to fail instead.
  */
 
 require __DIR__ . '/bootstrap.php';
@@ -30,7 +31,7 @@ $name = getenv('ZQUERY_TEST_DB') ?: 'zquery_test_' . bin2hex(random_bytes(4));
 
 if (!extension_loaded('mysqli') || !extension_loaded('pdo_mysql')) {
     echo 'Skipped: the mysqli and pdo_mysql extensions are required.' . PHP_EOL;
-    exit(0);
+    exit(getenv('ZQUERY_TEST_REQUIRED') ? 1 : 0);
 }
 
 if (preg_match('/^[A-Za-z0-9_]+$/', $name) !== 1) {
@@ -44,7 +45,7 @@ try {
     $admin = new mysqli($host, $user, $pass);
 } catch (mysqli_sql_exception $e) {
     echo "Skipped: cannot connect to MySQL at {$host} as '{$user}' ({$e->getMessage()})." . PHP_EOL;
-    exit(0);
+    exit(getenv('ZQUERY_TEST_REQUIRED') ? 1 : 0);
 }
 
 $existed = (int) $admin->query("SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '{$name}'")->fetch_row()[0] > 0;
@@ -203,6 +204,58 @@ foreach ($engines as $engine => $factory) {
     // errors keep SQL context and are not double-wrapped
     expectThrows(QueryException::class, fn() => $zq->statement('SELECT * FROM zq_missing'), 'bad SQL raises QueryException');
     $say('QueryException on failure');
+
+    // driver details survive the wrapping
+    $zq->statement('DROP TABLE IF EXISTS zq_stock');
+    $zq->statement('CREATE TABLE zq_stock (sku VARCHAR(20) PRIMARY KEY, qty INT NOT NULL, seen_at DATETIME NULL) ENGINE=InnoDB');
+    $zq->table('zq_stock')->insert(['sku' => 'dup', 'qty' => 1, 'seen_at' => new RawExpression('NOW()')])->executeInsert();
+    $duplicate = null;
+    try {
+        $zq->table('zq_stock')->insert(['sku' => 'dup', 'qty' => 2])->executeInsert();
+    } catch (QueryException $e) {
+        $duplicate = $e;
+    }
+    check([1062, '23000'], [$duplicate?->getCode(), $duplicate?->getSqlState()], 'duplicate key code and SQLSTATE');
+    check(['dup', 2], $duplicate->getParams(), 'exception params');
+    check($engine === 'pdo' ? PDOException::class : mysqli_sql_exception::class, $duplicate->getPrevious()::class, 'driver exception kept');
+    $say('QueryException carries the driver code and SQLSTATE');
+
+    // raw values, null conditions and the newer filters
+    $stock = static fn() => $zq->table('zq_stock');
+    check(true, $stock()->where('sku', '=', 'dup')->value('seen_at') !== null, 'raw insert value');
+    $stock()->insert([['sku' => 'a', 'qty' => 5], ['sku' => 'b', 'qty' => 9]])->executeInsert();
+    $stock()->where('sku', '=', 'a')->update(['qty' => new RawExpression('qty + 1')])->executeUpdate();
+    check('6', (string) $stock()->where('sku', '=', 'a')->value('qty'), 'raw update value');
+    check(2, $stock()->where('seen_at', '=', null)->count(), 'null equality');
+    check(1, $stock()->where('seen_at', '!=', null)->count(), 'null inequality');
+    check(1, $stock()->whereBetween('qty', 6, 8)->count(), 'between');
+    check(['dup'], $stock()->whereNotIn('sku', ['a', 'b'])->pluck('sku'), 'not in');
+    check(1, $stock()->where('qty', '>', 5)->whereRaw('sku = ? OR sku = ?', ['a', 'dup'])->count(), 'whereRaw is grouped');
+    check(['b', 'dup', 'a'], $stock()->orderByRaw('FIELD(sku, ?, ?, ?)', ['b', 'dup', 'a'])->pluck('sku'), 'orderByRaw');
+    check(1, count($stock()->select([new RawExpression('seen_at IS NULL AS missing')])->groupBy('missing')->havingRaw('COUNT(*) > ?', [1])->get()), 'havingRaw');
+    $say('raw values, null conditions, between, not in and raw clauses');
+
+    // subqueries, also as the safe replacement for a joined DELETE
+    $zq->table('zq_items')->insert(['name' => 'dup'])->executeInsert();
+    $matching = $zq->table('zq_items')->select([new RawExpression('1')])->whereColumn('zq_items.name', '=', 'zq_stock.sku');
+    check(['dup'], $stock()->whereExists($matching)->pluck('sku'), 'exists');
+    check(2, $stock()->whereNotExists($matching)->count(), 'not exists');
+    check(['b'], $stock()->where('qty', '=', $stock()->select([new RawExpression('MAX(qty)')]))->pluck('sku'), 'scalar subquery');
+    expectThrows(LogicException::class, fn() => $stock()->join('zq_items', 'zq_items.name', '=', 'zq_stock.sku')->where('qty', '>', 0)->executeDelete(), 'joined delete is refused');
+    check(3, $stock()->count(), 'a refused delete removes nothing');
+    check(1, $stock()->whereIn('sku', $zq->table('zq_items')->select(['name']))->executeDelete(), 'delete through a subquery');
+    $zq->table('zq_items')->where('name', '=', 'dup')->executeDelete();
+    $zq->statement('DROP TABLE zq_stock');
+    $say('subqueries and refused joined deletes');
+
+    // DDL commits implicitly, so the rollback may fail; the cause must surface and the state must reset
+    expectThrows(DomainException::class, fn() => $zq->transaction(function (ZQuery $db): void {
+        $db->statement('CREATE TABLE zq_stock (id INT)');
+        throw new DomainException('cause');
+    }), 'original exception after an implicit commit');
+    $zq->statement('DROP TABLE zq_stock');
+    check('ok', $zq->transaction(fn() => $zq->transaction(fn() => 'ok')), 'transactions work after a failed rollback');
+    $say('failed rollback keeps the cause and resets nesting');
 
     // transactions: commit, rollback, nested savepoint
     $zq->transaction(fn(ZQuery $db) => $db->table('zq_items')->insert(['name' => 'kiwi'])->executeInsert());

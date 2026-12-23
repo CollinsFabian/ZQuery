@@ -57,7 +57,7 @@ final class MysqliStatement implements StatementInterface
     public function execute(): void
     {
         if (!$this->stmt->execute()) {
-            throw new ConnectionException($this->stmt->error);
+            throw new ConnectionException($this->stmt->error, $this->stmt->sqlstate, $this->stmt->errno);
         }
 
         // Read before the statement is reused or closed; SELECTs report -1

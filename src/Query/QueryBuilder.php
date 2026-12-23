@@ -15,6 +15,7 @@ class QueryBuilder
     private array $columns = ['*'];
     private array $whereBindings = [];
     private array $havingBindings = [];
+    private array $orderBindings = [];
     private array $joins = [];
     private ?WhereClause $where = null;
     private ?GroupByClause $groupBy = null;
@@ -108,13 +109,16 @@ class QueryBuilder
      *  - where(['status' => 'active', 'role' => 'admin']) equality on each key
      *  - where(fn (QueryBuilder $q) => $q->where(...)->orWhere(...))  parenthesised group
      *
-     * Values are always bound as parameters.
+     * Values are bound as parameters. A QueryBuilder value becomes a subquery and a RawExpression
+     * is used as written. A null value becomes IS NULL with '=' and IS NOT NULL with '!=' or '<>'.
      *
      * @param string|array|Closure $column
      * @throws InvalidArgumentException On an unsupported operator or malformed condition.
      */
     public function where(string|array|Closure $column, ?string $operator = null, mixed $value = null): self
     {
+        $this->requireValue($column, func_num_args());
+
         return $this->addWhere(WhereClause::AND, $column, $operator, $value);
     }
 
@@ -127,21 +131,116 @@ class QueryBuilder
      */
     public function orWhere(string|array|Closure $column, ?string $operator = null, mixed $value = null): self
     {
+        $this->requireValue($column, func_num_args());
+
         return $this->addWhere(WhereClause::OR, $column, $operator, $value);
     }
 
     /**
-     * @param array<int, mixed> $values Must not be empty.
-     * @throws InvalidArgumentException When $values is empty.
+     * @param array<int, mixed>|QueryBuilder $values A non-empty list, or a subquery selecting one column.
+     * @throws InvalidArgumentException When $values is an empty array.
      */
-    public function whereIn(string $column, array $values): self
+    public function whereIn(string $column, array|QueryBuilder $values): self
     {
-        return $this->addWhereIn(WhereClause::AND, $column, $values);
+        return $this->addWhereIn(WhereClause::AND, $column, 'IN', $values);
     }
 
-    public function orWhereIn(string $column, array $values): self
+    public function orWhereIn(string $column, array|QueryBuilder $values): self
     {
-        return $this->addWhereIn(WhereClause::OR, $column, $values);
+        return $this->addWhereIn(WhereClause::OR, $column, 'IN', $values);
+    }
+
+    /**
+     * In SQL, NOT IN matches no rows at all when the list or subquery contains a NULL.
+     * A null in an array is rejected; filter a subquery with whereNotNull().
+     *
+     * @param array<int, mixed>|QueryBuilder $values A non-empty list, or a subquery selecting one column.
+     * @throws InvalidArgumentException When $values is an empty array or contains null.
+     */
+    public function whereNotIn(string $column, array|QueryBuilder $values): self
+    {
+        return $this->addWhereIn(WhereClause::AND, $column, 'NOT IN', $values);
+    }
+
+    public function orWhereNotIn(string $column, array|QueryBuilder $values): self
+    {
+        return $this->addWhereIn(WhereClause::OR, $column, 'NOT IN', $values);
+    }
+
+    /**
+     * Both ends are inclusive.
+     */
+    public function whereBetween(string $column, mixed $from, mixed $to): self
+    {
+        return $this->addWhereBetween(WhereClause::AND, $column, 'BETWEEN', $from, $to);
+    }
+
+    public function orWhereBetween(string $column, mixed $from, mixed $to): self
+    {
+        return $this->addWhereBetween(WhereClause::OR, $column, 'BETWEEN', $from, $to);
+    }
+
+    public function whereNotBetween(string $column, mixed $from, mixed $to): self
+    {
+        return $this->addWhereBetween(WhereClause::AND, $column, 'NOT BETWEEN', $from, $to);
+    }
+
+    public function orWhereNotBetween(string $column, mixed $from, mixed $to): self
+    {
+        return $this->addWhereBetween(WhereClause::OR, $column, 'NOT BETWEEN', $from, $to);
+    }
+
+    /**
+     * Compare two columns. Mostly useful to tie a whereExists() subquery to the outer query.
+     *
+     * @throws InvalidArgumentException On an unsupported operator.
+     */
+    public function whereColumn(string $first, string $operator, string $second): self
+    {
+        $this->whereClause()->addExpression($first, $operator, $this->grammar->escapeIdentifier($second), WhereClause::AND);
+        return $this;
+    }
+
+    public function orWhereColumn(string $first, string $operator, string $second): self
+    {
+        $this->whereClause()->addExpression($first, $operator, $this->grammar->escapeIdentifier($second), WhereClause::OR);
+        return $this;
+    }
+
+    public function whereExists(QueryBuilder $query): self
+    {
+        return $this->addWhereExists(WhereClause::AND, 'EXISTS', $query);
+    }
+
+    public function orWhereExists(QueryBuilder $query): self
+    {
+        return $this->addWhereExists(WhereClause::OR, 'EXISTS', $query);
+    }
+
+    public function whereNotExists(QueryBuilder $query): self
+    {
+        return $this->addWhereExists(WhereClause::AND, 'NOT EXISTS', $query);
+    }
+
+    public function orWhereNotExists(QueryBuilder $query): self
+    {
+        return $this->addWhereExists(WhereClause::OR, 'NOT EXISTS', $query);
+    }
+
+    /**
+     * Add SQL as written, wrapped in parentheses so an OR inside it cannot escape the other
+     * conditions. Never build $sql from user input; pass values through $bindings.
+     *
+     * @param array<int, mixed> $bindings One value per `?` in $sql.
+     */
+    public function whereRaw(string $sql, array $bindings = []): self
+    {
+        return $this->addRawWhere(WhereClause::AND, "({$sql})", array_values($bindings));
+    }
+
+    public function orWhereRaw(string $sql, array $bindings = []): self
+    {
+        return $this->addRawWhere(WhereClause::OR, "({$sql})", array_values($bindings));
     }
 
     public function whereNull(string $column): self
@@ -195,12 +294,39 @@ class QueryBuilder
     }
 
     /**
-     * Any direction other than DESC (case-insensitive) is treated as ASC.
+     * Add SQL as written, wrapped in parentheses, e.g. `havingRaw('COUNT(*) > ?', [5])`.
+     *
+     * @param array<int, mixed> $bindings One value per `?` in $sql.
+     */
+    public function havingRaw(string $sql, array $bindings = []): self
+    {
+        $this->having ??= new HavingClause();
+        $this->having->addRaw("({$sql})");
+        $this->addBinding(array_values($bindings), 'having');
+        return $this;
+    }
+
+    /**
+     * @param string $direction ASC or DESC, in any case.
+     * @throws InvalidArgumentException On any other direction.
      */
     public function orderBy(string $column, string $direction = 'ASC'): self
     {
         $this->orderBy ??= new OrderByClause();
         $this->orderBy->add($column, $direction);
+        return $this;
+    }
+
+    /**
+     * Add SQL as written, including any direction, e.g. `orderByRaw('FIELD(status, ?, ?)', ['new', 'open'])`.
+     *
+     * @param array<int, mixed> $bindings One value per `?` in $sql.
+     */
+    public function orderByRaw(string $sql, array $bindings = []): self
+    {
+        $this->orderBy ??= new OrderByClause();
+        $this->orderBy->addRaw($sql);
+        $this->addBinding(array_values($bindings), 'order');
         return $this;
     }
 
@@ -404,6 +530,7 @@ class QueryBuilder
     /**
      * @return int Affected rows.
      * @throws \RuntimeException When no WHERE clause or no columns were set.
+     * @throws \LogicException When the builder has joins, grouping or HAVING.
      */
     public function executeUpdate(): int
     {
@@ -413,6 +540,7 @@ class QueryBuilder
     /**
      * @return int Affected rows.
      * @throws \RuntimeException When no WHERE clause was set.
+     * @throws \LogicException When the builder has joins, grouping or HAVING.
      */
     public function executeDelete(): int
     {
@@ -487,6 +615,7 @@ class QueryBuilder
     {
         $query = clone $this;
         $query->orderBy = null;
+        $query->orderBindings = [];
         $query->limit = null;
 
         $countColumn = $column === '*' ? '*' : $this->grammar->escapeIdentifier($column);
@@ -593,11 +722,11 @@ class QueryBuilder
 
     /**
      * Bindings in the order their placeholders appear in compiled SELECT SQL
-     * (WHERE first, then HAVING), regardless of fluent call order.
+     * (WHERE, HAVING, then ORDER BY), regardless of fluent call order.
      */
     public function getBindings(): array
     {
-        return array_merge($this->whereBindings, $this->havingBindings);
+        return array_merge($this->whereBindings, $this->havingBindings, $this->orderBindings);
     }
 
     public function hasWhere(): bool
@@ -643,8 +772,7 @@ class QueryBuilder
 
             foreach ($column as $key => $condition) {
                 if (!is_array($condition)) {
-                    $this->whereClause()->add((string) $key, '=', $boolean);
-                    $this->addBinding([$condition]);
+                    $this->addCondition($boolean, (string) $key, '=', $condition);
                     continue;
                 }
 
@@ -653,17 +781,54 @@ class QueryBuilder
                 }
 
                 [$name, $op, $val] = array_values($condition);
-                $this->whereClause()->add($name, $op, $boolean);
-                $this->addBinding([$val]);
+                $this->addCondition($boolean, $name, $op, $val);
             }
 
             return $this;
         }
 
-        $this->whereClause()->add($column, $operator ?? '=', $boolean);
-        $this->addBinding([$value]);
+        $this->addCondition($boolean, $column, $operator ?? '=', $value);
 
         return $this;
+    }
+
+    private function addCondition(string $boolean, string $column, string $operator, mixed $value): void
+    {
+        if ($value instanceof self) {
+            $sub = $value->compileSelect();
+            $this->whereClause()->addExpression($column, $operator, "({$sub['sql']})", $boolean);
+            $this->addBinding($sub['params']);
+            return;
+        }
+
+        if ($value instanceof RawExpression) {
+            $this->whereClause()->addExpression($column, $operator, $value->get(), $boolean);
+            return;
+        }
+
+        $nullTest = $value !== null ? null : match (trim($operator)) {
+            '=' => ' IS NULL',
+            '!=', '<>' => ' IS NOT NULL',
+            default => null,
+        };
+
+        if ($nullTest !== null) {
+            $this->addRawWhere($boolean, $this->grammar->escapeIdentifier($column) . $nullTest);
+            return;
+        }
+
+        $this->whereClause()->add($column, $operator, $boolean);
+        $this->addBinding([$value]);
+    }
+
+    /**
+     * where('col') would otherwise read as "col IS NULL", which is too easy to write by accident.
+     */
+    private function requireValue(string|array|Closure $column, int $argumentCount): void
+    {
+        if (is_string($column) && $argumentCount < 3) {
+            throw new InvalidArgumentException("where('{$column}', ...) needs a column, an operator and a value.");
+        }
     }
 
     private function addWhereGroup(string $boolean, Closure $callback): self
@@ -679,21 +844,52 @@ class QueryBuilder
         return $this;
     }
 
-    private function addWhereIn(string $boolean, string $column, array $values): self
+    private function addWhereIn(string $boolean, string $column, string $operator, array|QueryBuilder $values): self
     {
+        if ($values instanceof self) {
+            $sub = $values->compileSelect();
+
+            return $this->addRawWhere(
+                $boolean,
+                "{$this->grammar->escapeIdentifier($column)} {$operator} ({$sub['sql']})",
+                $sub['params']
+            );
+        }
+
         if ($values === []) {
-            throw new InvalidArgumentException('whereIn() requires at least one value.');
+            throw new InvalidArgumentException(($operator === 'IN' ? 'whereIn()' : 'whereNotIn()') . ' requires at least one value.');
+        }
+
+        if ($operator === 'NOT IN' && in_array(null, $values, true)) {
+            throw new InvalidArgumentException('whereNotIn() values cannot contain null, because NOT IN would then match nothing.');
         }
 
         return $this->addRawWhere(
             $boolean,
             sprintf(
-                '%s IN (%s)',
+                '%s %s (%s)',
                 $this->grammar->escapeIdentifier($column),
+                $operator,
                 implode(', ', array_fill(0, count($values), '?'))
             ),
             array_values($values)
         );
+    }
+
+    private function addWhereBetween(string $boolean, string $column, string $operator, mixed $from, mixed $to): self
+    {
+        return $this->addRawWhere(
+            $boolean,
+            "{$this->grammar->escapeIdentifier($column)} {$operator} ? AND ?",
+            [$from, $to]
+        );
+    }
+
+    private function addWhereExists(string $boolean, string $operator, QueryBuilder $query): self
+    {
+        $sub = $query->compileSelect();
+
+        return $this->addRawWhere($boolean, "{$operator} ({$sub['sql']})", $sub['params']);
     }
 
     private function addRawWhere(string $boolean, string $sql, array $bindings = []): self
@@ -713,12 +909,11 @@ class QueryBuilder
 
     private function addBinding(array $params, string $section = 'where'): void
     {
-        if ($section === 'having') {
-            $this->havingBindings = array_merge($this->havingBindings, $params);
-            return;
-        }
-
-        $this->whereBindings = array_merge($this->whereBindings, $params);
+        match ($section) {
+            'having' => $this->havingBindings = array_merge($this->havingBindings, $params),
+            'order' => $this->orderBindings = array_merge($this->orderBindings, $params),
+            default => $this->whereBindings = array_merge($this->whereBindings, $params),
+        };
     }
 
     /**

@@ -19,7 +19,10 @@ class PdoConnection implements ConnectionInterface
     public function prepare(string $sql): StatementInterface
     {
         $stmt = $this->pdo->prepare($sql);
-        if ($stmt === false) throw new QueryException($sql, [], implode(';', $this->pdo->errorInfo()));
+        if ($stmt === false) {
+            $info = $this->pdo->errorInfo();
+            throw new QueryException($sql, [], implode(';', $info), $info[0], (int) ($info[1] ?? 0));
+        }
 
         return new PdoStatement($stmt);
     }
@@ -34,7 +37,7 @@ class PdoConnection implements ConnectionInterface
         } catch (QueryException $e) {
             throw $e;
         } catch (\Throwable $e) {
-            throw new QueryException($sql, $params, $e->getMessage());
+            throw QueryException::fromThrowable($sql, $params, $e);
         }
     }
 

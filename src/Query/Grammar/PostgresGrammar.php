@@ -24,11 +24,10 @@ class PostgresGrammar extends AbstractGrammar
 
     public function compileUpdate(QueryBuilder $builder): array
     {
-        $this->requireWhere($builder, 'UPDATE');
+        $this->requireSafeWrite($builder, 'UPDATE');
 
         $table = $this->escapeIdentifier($builder->getTable());
-        $set = $this->compileSet($builder);
-        $values = array_values($builder->getUpdateData());
+        [$set, $values] = $this->compileSet($builder);
 
         if (!$this->needsLimitSubquery($builder)) {
             return [
@@ -46,7 +45,7 @@ class PostgresGrammar extends AbstractGrammar
 
     public function compileDelete(QueryBuilder $builder): array
     {
-        $this->requireWhere($builder, 'DELETE');
+        $this->requireSafeWrite($builder, 'DELETE');
 
         $table = $this->escapeIdentifier($builder->getTable());
 

@@ -44,6 +44,8 @@ $zq->table('users')
     ->where('age', '>', 18)
     ->where(['role' => 'admin', 'verified' => 1])         // equality on each key
     ->whereNull('deleted_at')
+    ->whereBetween('created_at', '2026-01-01', '2026-12-31')
+    ->whereNotIn('status', ['banned', 'closed'])
     ->get();
 
 // OR conditions and groups
@@ -55,6 +57,13 @@ $zq->table('posts')
 ```
 
 `AND` binds tighter than `OR`. Put an `orWhere` inside a group whenever other conditions (tenant, soft delete, permissions) must always apply.
+
+A builder works as a subquery:
+
+```php
+$banned = $zq->table('bans')->select(['user_id'])->where('active', '=', 1);
+$zq->table('users')->whereIn('id', $banned)->get();
+```
 
 ## Join, Group, Aggregate
 
@@ -88,6 +97,7 @@ $id = $zq->table('users')->insert(['email' => 'c@example.com'])->insertGetId();
 
 // Update / delete (a WHERE clause is required)
 $zq->table('users')->where('id', '=', 10)->update(['status' => 'disabled'])->executeUpdate();        // affected rows
+$zq->table('posts')->where('id', '=', 5)->update(['hits' => $zq->raw('hits + 1')])->executeUpdate();
 $zq->table('users')->where('id', '=', 10)->executeDelete();                                          // affected rows
 ```
 
@@ -148,7 +158,7 @@ try {
 $row = $zq->statement('SELECT * FROM users WHERE email = ?', ['ada@example.com'])->fetch();
 ```
 
-Use this for anything the builder lacks: subqueries, `BETWEEN`, `UNION`.
+Use this for anything the builder lacks, such as `UNION`. For part of a query, use `whereRaw()`, `havingRaw()` or `orderByRaw()`.
 
 ## Log Queries
 

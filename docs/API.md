@@ -52,7 +52,7 @@ $zq->transaction(function (ZQuery $db) {
 $affected = $zq->transaction(fn (ZQuery $db) => $db->table('orders')->insert(['total' => 10])->executeInsert());
 ```
 
-Nested calls create savepoints, so an exception in an inner block rolls back only that block. In MySQL, DDL statements (`CREATE`, `ALTER`, ...) commit implicitly.
+Nested calls create savepoints, so an exception in an inner block rolls back only that block. If the rollback itself fails, you still get the original exception. In MySQL, DDL statements (`CREATE`, `ALTER`, ...) commit implicitly.
 
 ### Manual transactions
 
@@ -101,8 +101,16 @@ Types: `INNER`, `LEFT`, `RIGHT`, `FULL` (MySQL has no `FULL JOIN`). An unsupport
 | `where([['id', '>', 5], ['age', '<', 30]])` | list of `[column, operator, value]` |
 | `where(fn ($q) => ...)` | a parenthesised group |
 | `orWhere(...)` | same forms as `where()`, joined with OR |
-| `whereIn($col, $values)` / `orWhereIn(...)` | `IN (?, ?, ...)`. An empty array throws `InvalidArgumentException`. |
-| `whereNull($col)` / `whereNotNull($col)` | `IS NULL` / `IS NOT NULL`. `orWhere...` variants exist. |
+| `where('hits', '>', $zq->raw('max_hits'))` | raw SQL as the value |
+| `where('score', '=', $query)` | a [subquery](#subqueries) as the value |
+| `whereIn($col, $values)` / `whereNotIn(...)` | `IN (?, ?, ...)` / `NOT IN (...)`. `$values` is a list or a subquery. An empty array throws `InvalidArgumentException`. |
+| `whereBetween($col, $from, $to)` / `whereNotBetween(...)` | `BETWEEN ? AND ?`, both ends included |
+| `whereColumn($first, $operator, $second)` | compares two columns |
+| `whereExists($query)` / `whereNotExists($query)` | `EXISTS (subquery)` |
+| `whereRaw($sql, $bindings = [])` | SQL as written, in parentheses, with a value per `?` |
+| `whereNull($col)` / `whereNotNull($col)` | `IS NULL` / `IS NOT NULL` |
+
+Every `where...` method has an `orWhere...` variant, such as `orWhereIn()` and `orWhereRaw()`.
 
 `orWhere()` with an array or closure makes one group, so its members stay AND-ed:
 
@@ -117,7 +125,26 @@ $zq->table('users')
 
 `AND` binds tighter than `OR`: `where(a)->where(b)->orWhere(c)` means `(a AND b) OR c`. Put an `orWhere` inside a group when other conditions (tenant, soft delete, permissions) must always apply.
 
-`where('col', '=', null)` produces `= NULL`, which never matches. Use `whereNull()`.
+A `null` value compiles to `IS NULL` with `=`, and to `IS NOT NULL` with `!=` or `<>`. Check values that must not be null before you filter on them: `where('reset_token', '=', $token)` with a null `$token` matches every row that has no token.
+
+`NOT IN` matches nothing when its list contains a `NULL`. `whereNotIn()` rejects a null in an array. For a subquery on a nullable column, add `whereNotNull()` to it.
+
+### Subqueries
+
+Pass a builder where a value is expected. It is compiled at that moment, so later changes to it have no effect on the outer query.
+
+```php
+$banned = $zq->table('bans')->select(['user_id'])->where('active', '=', 1);
+$zq->table('users')->whereIn('id', $banned)->executeDelete();
+
+$paid = $zq->table('orders')
+    ->select([$zq->raw('1')])
+    ->whereColumn('orders.user_id', '=', 'users.id')
+    ->where('status', '=', 'paid');
+$zq->table('users')->whereExists($paid)->get();
+```
+
+MySQL rejects `LIMIT` inside an `IN` subquery, and does not let `UPDATE` or `DELETE` read the table it is changing in a subquery.
 
 ### Grouping and ordering
 
@@ -125,7 +152,9 @@ $zq->table('users')
 | --- | --- |
 | `groupBy($col)` / `groupByMany(array $cols)` | Add `GROUP BY` columns. |
 | `having($col, $operator, $value)` | Add a `HAVING` condition (AND only). The column can be a select alias. |
-| `orderBy($col, $direction = 'ASC')` | `DESC` (any case) sorts descending, anything else ascending. |
+| `havingRaw($sql, $bindings = [])` | SQL as written: `havingRaw('COUNT(*) > ?', [5])`. |
+| `orderBy($col, $direction = 'ASC')` | `ASC` or `DESC`, in any case. Anything else throws `InvalidArgumentException`. |
+| `orderByRaw($sql, $bindings = [])` | SQL as written, including the direction. |
 | `latest($col = 'created_at')` / `oldest(...)` | `orderBy` with `DESC` / `ASC`. |
 | `limit(int $limit, ?int $offset = null)` | `LIMIT n OFFSET m`. Replaces an earlier limit. |
 
@@ -168,6 +197,7 @@ $zq->table('users')->insert([
 ```
 
 - `update` and `delete` throw `RuntimeException` without a `WHERE` clause. To change every row, use `statement()`.
+- `update` and `delete` throw `LogicException` when the builder has `join()`, `groupBy()` or `having()`. Filter with `whereIn()` or `whereExists()` and a subquery instead.
 - MySQL allows 65,535 placeholders per statement (rows x columns). Split large imports with `array_chunk()`.
 - `insertGetId()` returns an `int` for numeric ids. On PostgreSQL with PDO, use `statement('INSERT ... RETURNING id', ...)` instead.
 - On MySQL, use `limit()` without an offset in `update` and `delete`.
@@ -187,10 +217,11 @@ $admins = (clone $active)->where('role', '=', 'admin');
 
 ## Raw Expressions
 
-`$zq->raw($sql)` (or `new \ZQuery\Query\RawExpression($sql)`) marks SQL that is used as written. It works in `select()` and `addSelect()`.
+`$zq->raw($sql)` (or `new \ZQuery\Query\RawExpression($sql)`) marks SQL that is used as written. It works in `select()` and `addSelect()`, and as a value in `where()`, `insert()`, `update()` and `upsert()`.
 
 ```php
 $zq->table('orders')->select(['user_id', $zq->raw('SUM(total) AS spent')])->groupBy('user_id')->get();
+$zq->table('posts')->where('id', '=', 5)->update(['hits' => $zq->raw('hits + 1')])->executeUpdate();
 ```
 
 ## Safety
@@ -198,7 +229,7 @@ $zq->table('orders')->select(['user_id', $zq->raw('SUM(total) AS spent')])->grou
 - Values are always sent as bound parameters.
 - Table and column names are escaped. If a column name comes from user input, check it against an allow-list first.
 - Operators must be one of `=`, `<`, `>`, `<=`, `>=`, `<>`, `!=`, `<=>`, `LIKE`, `NOT LIKE`. Anything else throws `InvalidArgumentException`.
-- `raw()` and `statement()` SQL is sent unchanged. Never build it from user input.
+- SQL given to `raw()`, `statement()`, `whereRaw()`, `havingRaw()` and `orderByRaw()` is sent unchanged. Never build it from user input.
 
 ## Logging
 
@@ -222,12 +253,31 @@ Every statement is logged, including failed ones. Parameters are not masked, so 
 | --- | --- |
 | `ZQuery\Exceptions\QueryException` | A statement fails. The message includes the SQL and parameters, so avoid showing it to end users. |
 | `ZQuery\Exceptions\ConnectionException` | The connection is unavailable. |
-| `InvalidArgumentException` | Bad operator or join type, empty `whereIn()`, or mismatched insert rows. |
+| `InvalidArgumentException` | Bad operator, join type or sort direction, empty `whereIn()`, or mismatched insert rows. |
+| `LogicException` | `update` or `delete` with joins or grouping, or unbalanced transaction calls. |
 | `RuntimeException` | `update` or `delete` without `WHERE`, or `update` without columns. |
+
+`QueryException` keeps the driver's details:
+
+| Method | Returns |
+| --- | --- |
+| `getCode()` | Driver error number, or 0. MySQL: `1062` duplicate key, `1213` deadlock. |
+| `getSqlState()` | SQLSTATE or `null`. Use this on PostgreSQL: `23505` duplicate key, `40P01` deadlock. |
+| `getSql()` / `getParams()` | The failed statement. |
+| `getPrevious()` | The original `mysqli_sql_exception` or `PDOException`. |
+
+```php
+try {
+    $zq->table('users')->insert(['email' => $email])->executeInsert();
+} catch (QueryException $e) {
+    if ($e->getCode() !== 1062) throw $e;
+    // email already taken
+}
+```
 
 ## Limits
 
-- No subqueries, `UNION`, or `BETWEEN`. Use `statement()`.
+- No `UNION`, and no subqueries in `select()`, `join()` or `table()`. Use `statement()`.
 - `having()` supports AND only.
 - The table prefix applies to names passed to `table()`, not to joined tables or raw SQL.
 - `getConnection()->lastInsertId()` returns `0` after any later query. Use `insertGetId()` to avoid this.

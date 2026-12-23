@@ -41,7 +41,8 @@ final class PdoStatement implements StatementInterface
     public function execute(): void
     {
         if (!$this->stmt->execute()) {
-            throw new ConnectionException($this->stmt->errorInfo()[2] ?? 'Statement execution failed.');
+            $info = $this->stmt->errorInfo();
+            throw new ConnectionException($info[2] ?? 'Statement execution failed.', $info[0], (int) ($info[1] ?? 0));
         }
     }
 

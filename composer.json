@@ -25,7 +25,8 @@
     },
     "scripts": {
         "test": "php tests/SqlCompilationTest.php",
-        "test:integration": "php tests/IntegrationTest.php"
+        "test:integration": "php tests/IntegrationTest.php",
+        "test:postgres": "php tests/PostgresTest.php"
     },
     "minimum-stability": "stable",
     "prefer-stable": true

@@ -550,4 +550,169 @@ run('transaction() shares nesting with manual calls and unwinds unbalanced callb
     assertSameValue(['begin', 'rollback', 'begin', 'commit'], $connection->transactionCalls, 'Depth must reset after an unbalanced callback.');
 });
 
+function expectThrown(string $class, callable $fn, string $message): Throwable
+{
+    try {
+        $fn();
+    } catch (Throwable $e) {
+        assertSameValue(true, $e instanceof $class, $message . ' Got ' . $e::class . ': ' . $e->getMessage());
+        return $e;
+    }
+
+    throw new RuntimeException($message . ' Nothing was thrown.');
+}
+
+run('UPDATE and DELETE refuse clauses they would otherwise drop', function (): void {
+    foreach ([new MysqlGrammar(), new PostgresGrammar()] as $grammar) {
+        $base = fn() => builder($grammar)->where('tenant', '=', 7)->update(['a' => 1]);
+        $builders = [
+            $base()->join('bans', 'bans.user_id', '=', 'users.id'),
+            $base()->groupBy('tenant'),
+            $base()->having('tenant', '>', 1),
+        ];
+        foreach ($builders as $query) {
+            expectThrown(LogicException::class, fn() => $query->compileUpdate(), 'UPDATE dropped a clause.');
+            expectThrown(LogicException::class, fn() => $query->compileDelete(), 'DELETE dropped a clause.');
+        }
+    }
+});
+
+run('A failed rollback keeps the original exception and resets the nesting', function (): void {
+    $connection = new NullConnection();
+    $connection->rollBackError = new RuntimeException('server has gone away');
+    $zq = new ZQuery\ZQuery($connection);
+
+    $e = expectThrown(DomainException::class, fn() => $zq->transaction(fn() => throw new DomainException('original')), 'Original exception lost.');
+    assertSameValue('original', $e->getMessage(), 'Original message lost.');
+
+    $zq->beginTransaction();
+    expectThrown(RuntimeException::class, fn() => $zq->rollBack(), 'A manual rollBack() must still report its failure.');
+
+    $connection->rollBackError = null;
+    $zq->transaction(fn() => null);
+    assertSameValue([], $connection->executed, 'A stuck depth would have issued a SAVEPOINT.');
+    assertSameValue('commit', end($connection->transactionCalls), 'The next transaction must be a real one.');
+});
+
+run('Null values compile to IS NULL and IS NOT NULL', function (): void {
+    $compiled = builder(new MysqlGrammar())
+        ->where('a', '=', null)
+        ->where('b', '!=', null)
+        ->orWhere('c', '<>', null)
+        ->where(['d' => null, 'e' => 1])
+        ->where([['f', '=', null]])
+        ->where('g', '<=>', null)
+        ->compileSelect();
+
+    assertSameValue(
+        'SELECT * FROM `users` WHERE `a` IS NULL AND `b` IS NOT NULL OR `c` IS NOT NULL AND `d` IS NULL AND `e` = ? AND `f` IS NULL AND `g` <=> ?',
+        $compiled['sql'],
+        'Null SQL did not match.'
+    );
+    assertSameValue([1, null], $compiled['params'], 'Null bindings did not match.');
+    expectInvalid(fn() => builder(new MysqlGrammar())->where('a'), 'where() without a value accepted.');
+    expectInvalid(fn() => builder(new MysqlGrammar())->orWhere('a', '='), 'orWhere() without a value accepted.');
+});
+
+run('Raw expressions work in insert, update and where values', function (): void {
+    $now = new RawExpression('NOW()');
+
+    $insert = builder(new MysqlGrammar())->insert([['a' => 1, 'at' => $now], ['a' => 2, 'at' => 'x']])->compileInsert();
+    assertSameValue('INSERT INTO `users` (`a`, `at`) VALUES (?, NOW()), (?, ?)', $insert['sql'], 'Raw insert did not match.');
+    assertSameValue([1, 2, 'x'], $insert['params'], 'Raw insert params did not match.');
+
+    $data = ['hits' => new RawExpression('hits + 1'), 'name' => 'n'];
+    $mysql = builder(new MysqlGrammar())->where('at', '<', $now)->where('id', '=', 5)->update($data)->compileUpdate();
+    assertSameValue('UPDATE `users` SET `hits` = hits + 1, `name` = ? WHERE `at` < NOW() AND `id` = ?', $mysql['sql'], 'Raw update did not match.');
+    assertSameValue(['n', 5], $mysql['params'], 'Raw update params did not match.');
+
+    $pg = builder(new PostgresGrammar())->where('id', '=', 5)->limit(1)->update($data)->compileUpdate();
+    assertSameValue([5, 'n'], $pg['params'], 'Raw limited update params did not match.');
+});
+
+run('whereNotIn, whereBetween, whereColumn and whereRaw compile with ordered bindings', function (): void {
+    $compiled = builder(new MysqlGrammar())
+        ->whereNotIn('a', [1, 2])
+        ->orWhereNotIn('b', [3])
+        ->whereBetween('c', 4, 5)
+        ->orWhereBetween('d', 6, 7)
+        ->whereNotBetween('e', 8, 9)
+        ->orWhereNotBetween('f', 10, 11)
+        ->whereColumn('g', '>', 'users.h')
+        ->orWhereColumn('i', '=', 'j')
+        ->whereRaw('k = ? OR l = ?', [12, 13])
+        ->orWhereRaw('m IS TRUE')
+        ->compileSelect();
+
+    assertSameValue(
+        'SELECT * FROM `users` WHERE `a` NOT IN (?, ?) OR `b` NOT IN (?) AND `c` BETWEEN ? AND ? OR `d` BETWEEN ? AND ?'
+        . ' AND `e` NOT BETWEEN ? AND ? OR `f` NOT BETWEEN ? AND ? AND `g` > `users`.`h` OR `i` = `j` AND (k = ? OR l = ?) OR (m IS TRUE)',
+        $compiled['sql'],
+        'New where SQL did not match.'
+    );
+    assertSameValue(range(1, 13), $compiled['params'], 'New where bindings did not match.');
+    expectInvalid(fn() => builder(new MysqlGrammar())->whereNotIn('a', []), 'Empty whereNotIn accepted.');
+    expectInvalid(fn() => builder(new MysqlGrammar())->whereNotIn('a', [1, null]), 'Null in whereNotIn accepted.');
+    expectInvalid(fn() => builder(new MysqlGrammar())->whereColumn('a', 'nope', 'b'), 'Bad whereColumn operator accepted.');
+});
+
+run('Subqueries compile in place and keep binding order', function (): void {
+    $grammar = new MysqlGrammar();
+    $bans = builder($grammar, 'bans')->select(['user_id'])->where('level', '>', 2);
+    $orders = builder($grammar, 'orders')->select([new RawExpression('1')])->whereColumn('orders.user_id', '=', 'users.id')->where('total', '>', 3);
+    $max = builder($grammar, 'scores')->select([new RawExpression('MAX(points)')])->where('season', '=', 4);
+
+    $query = builder($grammar)
+        ->where('tenant', '=', 1)
+        ->whereIn('id', $bans)
+        ->whereNotIn('id', $bans)
+        ->whereExists($orders)
+        ->orWhereNotExists($orders)
+        ->where('points', '=', $max)
+        ->where('z', '=', 5);
+
+    $banSql = '(SELECT `user_id` FROM `bans` WHERE `level` > ?)';
+    $orderSql = '(SELECT 1 FROM `orders` WHERE `orders`.`user_id` = `users`.`id` AND `total` > ?)';
+    $where = "`tenant` = ? AND `id` IN {$banSql} AND `id` NOT IN {$banSql} AND EXISTS {$orderSql} OR NOT EXISTS {$orderSql}"
+        . ' AND `points` = (SELECT MAX(points) FROM `scores` WHERE `season` = ?) AND `z` = ?';
+
+    assertSameValue("DELETE FROM `users` WHERE {$where}", $query->compileDelete()['sql'], 'Subquery SQL did not match.');
+    assertSameValue([1, 2, 2, 3, 3, 4, 5], $query->compileDelete()['params'], 'Subquery bindings did not match.');
+
+    $bans->where('later', '=', 1);
+    assertSameValue([1, 2, 2, 3, 3, 4, 5], $query->getBindings(), 'Changing a subquery afterwards must not affect the outer query.');
+});
+
+run('havingRaw and orderByRaw bind after WHERE', function (): void {
+    $query = builder(new MysqlGrammar())
+        ->orderByRaw('FIELD(status, ?, ?)', ['new', 'open'])
+        ->orderBy('id', 'desc')
+        ->havingRaw('COUNT(*) > ?', [5])
+        ->having('total', '<', 9)
+        ->groupBy('status')
+        ->where('a', '=', 1);
+    $compiled = $query->compileSelect();
+
+    assertSameValue(
+        'SELECT * FROM `users` WHERE `a` = ? GROUP BY `status` HAVING (COUNT(*) > ?) AND `total` < ? ORDER BY FIELD(status, ?, ?), `id` DESC',
+        $compiled['sql'],
+        'Raw having/order SQL did not match.'
+    );
+    assertSameValue([1, 5, 9, 'new', 'open'], $compiled['params'], 'Raw having/order bindings did not match.');
+
+    $delete = builder(new PostgresGrammar())->orderByRaw('a = ? DESC', [2])->limit(1)->where('b', '=', 1)->compileDelete();
+    assertSameValue([1, 2], $delete['params'], 'ORDER BY bindings must reach a limited DELETE.');
+
+    $captured = [];
+    $zq = new ZQuery\ZQuery(new NullConnection(), log: function (string $sql, array $params) use (&$captured): void {
+        $captured = [$sql, $params];
+    });
+    $zq->table('t')->where('a', '=', 1)->orderByRaw('b = ?', [2])->count();
+    assertSameValue(['SELECT COUNT(*) AS aggregate FROM `t` WHERE `a` = ? LIMIT 1', [1]], $captured, 'count() must drop ORDER BY bindings too.');
+});
+
+run('orderBy rejects unknown directions', function (): void {
+    expectInvalid(fn() => builder(new MysqlGrammar())->orderBy('id', 'DSC'), 'Bad direction accepted.');
+});
+
 echo PHP_EOL . 'SQL compilation tests passed.' . PHP_EOL;
